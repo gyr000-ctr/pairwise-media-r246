@@ -299,7 +299,194 @@ pub fn baseline(data: &[u8]) -> Result<Report, Code> {
 
 // ---- 待实现 ----
 
+/// 64×64 位转置所用的分步掩码。
+const M32: u64 = 0x0000_0000_FFFF_FFFF;
+const M16: u64 = 0x0000_FFFF_0000_FFFF;
+const M8: u64 = 0x00FF_00FF_00FF_00FF;
+const M4: u64 = 0x0F0F_0F0F_0F0F_0F0F;
+const M2: u64 = 0x3333_3333_3333_3333;
+const M1: u64 = 0x5555_5555_5555_5555;
+
+/// 原地实现 64×64 位转置：行字逐位跨行排列，行 0 为最高位平面。
+#[inline]
+fn tp_step(a: &mut [u64; 64], d: usize, keep: u64) {
+    let mut r0 = 0usize;
+    while r0 < 64 {
+        let (s0, s1) = a.split_at_mut(r0 + d);
+        let lo = &mut s0[r0..];
+        let hi = &mut s1[..d];
+        for i in 0..d {
+            let t = ((lo[i] >> d) ^ hi[i]) & keep;
+            lo[i] ^= t << d;
+            hi[i] ^= t;
+        }
+        r0 += 2 * d;
+    }
+}
+
+#[inline]
+fn transpose64(a: &mut [u64; 64]) {
+    tp_step(a, 32, M32);
+    tp_step(a, 16, M16);
+    tp_step(a, 8, M8);
+    tp_step(a, 4, M4);
+    tp_step(a, 2, M2);
+    tp_step(a, 1, M1);
+}
+
+/// 处理一个 64 元素块：装载元素字节、位转置、并按平面累计摘要/置位/奇偶与取值合计。
+#[inline(always)]
+fn process_block<const W: usize>(
+    body: &[u8],
+    base: usize,
+    cnt: usize,
+    ppb: usize,
+    ones: &mut u64,
+    parity: &mut u64,
+    digest: &mut u64,
+    total: &mut f64,
+    comp: &mut f64,
+) {
+    let mut words = [0u64; 64];
+    let off = base * W;
+    if W == 1 {
+        let src = &body[off..off + cnt];
+        let mut e = 0usize;
+        while e < cnt {
+            words[e] = src[e] as u64;
+            e += 1;
+        }
+    } else if W == 2 {
+        let mut e = 0usize;
+        while e < cnt {
+            let p = off + e * 2;
+            words[e] = u16::from_le_bytes([body[p], body[p + 1]]) as u64;
+            e += 1;
+        }
+    } else if W == 4 {
+        let mut e = 0usize;
+        while e < cnt {
+            let p = off + e * 4;
+            words[e] =
+                u32::from_le_bytes([body[p], body[p + 1], body[p + 2], body[p + 3]]) as u64;
+            e += 1;
+        }
+    } else {
+        let mut e = 0usize;
+        while e < cnt {
+            let p = off + e * 8;
+            let b: [u8; 8] = body[p..p + 8].try_into().unwrap();
+            words[e] = u64::from_le_bytes(b);
+            e += 1;
+        }
+    }
+
+    // 取值合计：与装载共用同一字，按宽度解码；顺序与元素序一致。
+    if W == 1 {
+        let mut e = 0usize;
+        while e < cnt {
+            kahan(total, comp, (words[e] as u8 as i8) as f64);
+            e += 1;
+        }
+    } else if W == 2 {
+        let mut e = 0usize;
+        while e < cnt {
+            kahan(total, comp, (words[e] as u16) as i16 as f64);
+            e += 1;
+        }
+    } else if W == 4 {
+        let mut e = 0usize;
+        while e < cnt {
+            kahan(total, comp, f32::from_bits(words[e] as u32) as f64);
+            e += 1;
+        }
+    } else {
+        let mut e = 0usize;
+        while e < cnt {
+            kahan(total, comp, f64::from_bits(words[e]));
+            e += 1;
+        }
+    }
+
+    transpose64(&mut words);
+
+    // 转置后 words[p] 是平面 p 的 64 位行；逐行累计置位数与摘要，并异或整行奇偶。
+    let mut p = 0usize;
+    while p < ppb {
+        let word = words[p];
+        let pc = word.count_ones();
+        *ones += pc as u64;
+        *digest = mix(*digest, word);
+        if (pc & 1) != 0 {
+            *parity ^= 1u64 << p;
+        }
+        p += 1;
+    }
+}
+
 /// 逐帧拆位平面并汇总；错误码见 Code，标记帧与尾部残头按跳过型计数。
+///
+/// 实现要点：每 64 个元素把其原始字节按小端读入 64 个 u64（元素 0 的最高字节平面
+/// 落在最高位），一次 SWAR 风暴完成 64×64 位转置，于是“每个平面 64 位一行”天然产出；
+/// 每行恰为一个 8 字节摘要词，逐平面累计置位数、摘要与整行奇偶即可。
+/// 取值合计按宽度单态展开并做 Neumaier 补偿求和；全程只用栈上定长数组，堆分配为 0。
 pub fn transpose(data: &[u8]) -> Result<Report, Code> {
-    todo!()
+    let mut rep = Report::empty();
+    let mut total = 0.0f64;
+    let mut comp = 0.0f64;
+    let n = data.len();
+    let mut off = 0usize;
+    while off < n {
+        if n - off < 8 {
+            rep.tails += 1;
+            break;
+        }
+        let (nelem, w, wf) = read_header(data, off)?;
+        let need = nelem * w;
+        if n - off - 8 < need {
+            return Err(Code::PayloadShort);
+        }
+        if wf & !0xFu32 != 0 {
+            return Err(Code::WidthReserved);
+        }
+        if w == 0 {
+            rep.markers += 1;
+            off += 8;
+            continue;
+        }
+        let body = &data[off + 8..off + 8 + need];
+        rep.frames += 1;
+        rep.planes += (w * 8) as u32;
+        let nb = (nelem + 63) / 64;
+        rep.blocks += nb as u64;
+        let ppb = w * 8;
+
+        let mut b = 0usize;
+        while b < nb {
+            let base = b * 64;
+            let cnt = if nelem - base >= 64 { 64 } else { nelem - base };
+            match w {
+                1 => process_block::<1>(
+                    body, base, cnt, ppb, &mut rep.ones, &mut rep.parity, &mut rep.digest,
+                    &mut total, &mut comp,
+                ),
+                2 => process_block::<2>(
+                    body, base, cnt, ppb, &mut rep.ones, &mut rep.parity, &mut rep.digest,
+                    &mut total, &mut comp,
+                ),
+                4 => process_block::<4>(
+                    body, base, cnt, ppb, &mut rep.ones, &mut rep.parity, &mut rep.digest,
+                    &mut total, &mut comp,
+                ),
+                _ => process_block::<8>(
+                    body, base, cnt, ppb, &mut rep.ones, &mut rep.parity, &mut rep.digest,
+                    &mut total, &mut comp,
+                ),
+            }
+            b += 1;
+        }
+        off += 8 + need;
+    }
+    rep.total = total + comp;
+    Ok(rep)
 }
